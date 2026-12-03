@@ -14,7 +14,8 @@ const KNOWN_ERRORS = new Map([
 ]);
 let writes = Promise.resolve();
 
-// Keep only fixed event labels and error types: never store peer IDs, tokens or paths.
+// Keep only fixed event labels, error types and the reason words of native errors:
+// never store addresses, peer IDs, tokens or paths.
 function record(stage, kind = "") {
   const line = new Date().toISOString() + " " + stage + (kind ? " " + kind : "") + "\n";
   const directory = app.getPath("userData");
@@ -40,12 +41,26 @@ export function logTransportEvent(stage) {
   record(stage);
 }
 
+// Native Iroh failures all share one name and code; only their message tells them
+// apart. Keep only its plain words and short numbers; addresses, identities, paths
+// and tokens do not have that shape.
+function nativeReason(error) {
+  if (error?.code !== "GenericFailure" || typeof error.message !== "string") return "";
+  return error.message.split(/[\s(){}\[\],;"]+/)
+    .map(word => word.replace(/^[.:']+|[.:']+$/g, ""))
+    .filter(word => /^(?:[A-Za-z][A-Za-z']{0,23}|\d{1,3})$/.test(word))
+    .join(" ").slice(0, 160);
+}
+
 export function logTransportFailure(stage, error) {
   const candidate = error instanceof Error ? error.name : typeof error;
   const type = /^[A-Za-z][A-Za-z0-9_]{0,47}$/.test(candidate) ? candidate : "Error";
-  const kind = KNOWN_ERRORS.get(error?.message) ?? type;
+  const known = KNOWN_ERRORS.get(error?.message);
+  const kind = known ?? type;
   const code = typeof error?.code === "string" && /^[A-Z0-9_]{1,40}$/.test(error.code)
     ? " " + error.code : "";
-  console.warn("Prismo Iroh", stage, kind + code);
-  record(stage, kind + code);
+  const reason = known ? "" : nativeReason(error);
+  const detail = kind + code + (reason ? " " + reason : "");
+  console.warn("Prismo Iroh", stage, detail);
+  record(stage, detail);
 }

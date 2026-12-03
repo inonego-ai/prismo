@@ -26,12 +26,12 @@ private class ChangeFolder(val name: String, val path: String) {
     var count = 0
 }
 
-private data class ChangeLine(
+internal data class ChangeLine(
     val path: String, val name: String, val depth: Int,
     val directory: Boolean, val count: Int = 0, val change: Change? = null
 )
 
-private fun changeLines(changes: List<Change>, collapsed: Set<String>): List<ChangeLine> {
+internal fun changeLines(changes: List<Change>, collapsed: Set<String>): List<ChangeLine> {
     val root = ChangeFolder("", "")
     for (change in changes) {
         val parts = change.path.split("/")
@@ -64,57 +64,36 @@ private fun changeLines(changes: List<Change>, collapsed: Set<String>): List<Cha
     return rows
 }
 
-private fun changeLabel(change: Change, section: String): Pair<String, Color> {
-    val kind = if (section == "staged") change.stagedKind else change.workingKind
-    return when (kind) {
-        "conflicted" -> "충돌" to Color(0xFFEF5350)
-        "untracked" -> "미추적" to Color(0xFF4DB6AC)
-        "added" -> "추가" to Color(0xFF66BB6A)
-        "deleted" -> "삭제" to Color(0xFFEF5350)
-        "renamed" -> "이름 변경" to Color(0xFFBA94F2)
-        "copied" -> "복사" to Color(0xFFBA94F2)
-        else -> "수정" to Color(0xFFFFBE62)
-    }
+internal fun changeKindLabel(kind: String): Pair<String, Color> = when (kind) {
+    "conflicted" -> "충돌" to Color(0xFFEF5350)
+    "untracked" -> "미추적" to Color(0xFF4DB6AC)
+    "added" -> "추가" to Color(0xFF66BB6A)
+    "deleted" -> "삭제" to Color(0xFFEF5350)
+    "renamed" -> "이름 변경" to Color(0xFFBA94F2)
+    "copied" -> "복사" to Color(0xFFBA94F2)
+    else -> "수정" to Color(0xFFFFBE62)
 }
 
 @Composable
-private fun ChangeTreeRow(
+internal fun ChangeTreeRow(
     line: ChangeLine,
-    section: String,
-    collapsed: Set<String>,
-    onToggle: (String) -> Unit,
-    open: (String, String?, Boolean) -> Unit
+    expanded: Boolean,
+    label: Pair<String, Color>?,
+    onClick: () -> Unit
 ) {
-    val start = treeIndent(line.depth)
-    val rowKey = section + ":" + line.path
-    val expanding = line.directory && rowKey !in collapsed
     Row(
         Modifier.fillMaxWidth()
-            .clickable {
-                if (line.directory) onToggle(rowKey)
-                else {
-                    val change = requireNotNull(line.change)
-                    val scope = when {
-                        section == "staged" -> "staged"
-                        change.workingKind == "untracked" -> "untracked"
-                        change.workingKind == "conflicted" -> null
-                        else -> "unstaged"
-                    }
-                    val deleted = if (section == "staged") change.stagedKind == "deleted"
-                        else change.workingKind == "deleted"
-                    open(change.path, scope, deleted)
-                }
-            }
-            .padding(start = start, end = 8.dp)
+            .clickable(onClick = onClick)
+            .padding(start = treeIndent(line.depth), end = 8.dp)
             .heightIn(min = 38.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (line.directory) {
-            Icon(if (expanding) Icons.Outlined.ExpandMore else Icons.Outlined.ChevronRight,
+            Icon(if (expanded) Icons.Outlined.ExpandMore else Icons.Outlined.ChevronRight,
                 contentDescription = null,
                 modifier = Modifier.size(15.dp),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            Icon(if (expanding) Icons.Outlined.FolderOpen else Icons.Outlined.Folder,
+            Icon(if (expanded) Icons.Outlined.FolderOpen else Icons.Outlined.Folder,
                 contentDescription = null, modifier = Modifier.size(17.dp),
                 tint = Color(0xFFD3A85F))
             Spacer(Modifier.width(7.dp))
@@ -132,16 +111,41 @@ private fun ChangeTreeRow(
             Column(Modifier.weight(1f)) {
                 Text(line.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     fontSize = 13.sp, lineHeight = 16.sp)
-                if (!line.directory && line.depth == 0 && line.path.contains("/")) {
+                if (line.depth == 0 && line.path.contains("/")) {
                     Text(line.path.substringBeforeLast("/"), maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            val (label, color) = changeLabel(requireNotNull(line.change), section)
-            Text(label, fontSize = 10.sp, color = color,
+            if (label != null) Text(label.first, fontSize = 10.sp, color = label.second,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.padding(start = 6.dp))
+        }
+    }
+}
+
+@Composable
+private fun StatusTreeRow(
+    line: ChangeLine,
+    section: String,
+    collapsed: Set<String>,
+    onToggle: (String) -> Unit,
+    open: (String, String?, Boolean) -> Unit
+) {
+    val rowKey = section + ":" + line.path
+    val kind = line.change?.let { if (section == "staged") it.stagedKind else it.workingKind }
+    ChangeTreeRow(line, expanded = rowKey !in collapsed,
+        label = if (line.directory) null else changeKindLabel(kind.orEmpty())) {
+        if (line.directory) onToggle(rowKey)
+        else {
+            val change = requireNotNull(line.change)
+            val scope = when {
+                section == "staged" -> "staged"
+                change.workingKind == "untracked" -> "untracked"
+                change.workingKind == "conflicted" -> null
+                else -> "unstaged"
+            }
+            open(change.path, scope, kind == "deleted")
         }
     }
 }
@@ -184,7 +188,7 @@ internal fun GitChangesTree(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
         }
         items(stagedRows, key = { "staged:" + it.path }) { line ->
-            ChangeTreeRow(line, "staged", collapsedSet, onToggle, open)
+            StatusTreeRow(line, "staged", collapsedSet, onToggle, open)
         }
         item(key = "working-title") {
             HorizontalDivider()
@@ -205,7 +209,7 @@ internal fun GitChangesTree(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
         }
         items(workingRows, key = { "working:" + it.path }) { line ->
-            ChangeTreeRow(line, "working", collapsedSet, onToggle, open)
+            StatusTreeRow(line, "working", collapsedSet, onToggle, open)
         }
     }
 }

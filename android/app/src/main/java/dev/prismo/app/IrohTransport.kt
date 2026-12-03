@@ -1,6 +1,8 @@
 package dev.prismo.app
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.util.Base64
 import android.util.Log
 import computer.iroh.BiStream
@@ -39,6 +41,7 @@ import okio.Timeout
 import okio.buffer
 import org.json.JSONObject
 import java.io.IOException
+import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -179,16 +182,43 @@ private class ActiveRequest {
     }
 }
 
+private data class NetworkBinding(val network: Network, val dnsServers: Set<InetAddress>)
+
+private fun currentNetwork(context: Context): NetworkBinding? {
+    val manager = context.getSystemService(ConnectivityManager::class.java)
+    val network = manager.activeNetwork ?: return null
+    val servers = manager.getLinkProperties(network)?.dnsServers.orEmpty().toSet()
+    return if (servers.isEmpty()) null else NetworkBinding(network, servers)
+}
+
+// Iroh cannot detect network changes on Android and its Kotlin binding cannot be
+// told about one, so an endpoint is only used on the network it was bound on. It
+// also reads the system DNS servers just once: lookups sent to a previous
+// network's servers time out before Iroh tries its public fallback.
 private object DeviceEndpoint {
     private val lock = Mutex()
     private var instance: Endpoint? = null
+    private var bound: NetworkBinding? = null
 
     suspend fun get(context: Context): Endpoint = lock.withLock {
-        instance ?: Endpoint.bind(EndpointOptions(
+        val network = currentNetwork(context)
+        instance?.let { current ->
+            // Without a network there is nothing newer to bind to.
+            if (network == null || network == bound) return@withLock current
+            Log.i("PrismoIroh", "Network changed; replacing endpoint")
+            instance = null
+            try { current.shutdown() }
+            catch (_: IrohException) { /* Already shut down. */ }
+            finally { current.close() }
+        }
+        Endpoint.bind(EndpointOptions(
             preset = presetN0(),
             secretKey = IrohIdentity.load(context),
             alpns = listOf(ALPN)
-        )).also { instance = it }
+        )).also {
+            instance = it
+            bound = network
+        }
     }
 }
 

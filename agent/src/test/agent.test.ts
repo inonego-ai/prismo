@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import test from "node:test";
 import { addRepository, listRepositories, removeRepository, repositoryRoot } from "../config.js";
 import { createApp } from "../api.js";
-import { getCommitDiff, getCommitFile, getCommitFileChanges, getCommits, getDiff, getRepositorySummaries, getStatus, parseStatus, readFileSnapshot, readImagePreview, readRepoFile, TreeStore } from "../git.js";
+import { getCommitDetail, getCommitDiff, getCommitFile, getCommitFileChanges,getCommits, getDiff, getRepositorySummaries, getStatus, parseStatus, readFileSnapshot, readImagePreview, readRepoFile, TreeStore } from "../git.js";
 import { PairingStore } from "../pairing.js";
 import { UpdateStore } from "../updates.js";
 
@@ -81,8 +81,7 @@ test("read-only repository registration and API behavior", async () => {
     const hash = history.json().commits[0].hash as string;
     const changedInCommit = await inject({ method: "GET", url: prefix +
       "/commits/" + hash + "/files" });
-    assert.deepEqual(changedInCommit.json().files, ["hello.ts"]);
-    assert.deepEqual(changedInCommit.json().deletedFiles, []);
+    assert.deepEqual(changedInCommit.json().changes, [{ path: "hello.ts", kind: "added" }]);
     const historicalFile = await inject({ method: "GET", url: prefix +
       "/commits/" + hash + "/file?path=hello.ts" });
     assert.equal(historicalFile.json().content, "const before = 1;\n");
@@ -131,8 +130,7 @@ test("read-only repository registration and API behavior", async () => {
     const { stdout: deletedHash } = await exec("git", ["rev-parse", "HEAD"], { cwd: repoPath });
     const deletedListing = await inject({ method: "GET", url: prefix +
       "/commits/" + deletedHash.trim() + "/files" });
-    assert.deepEqual(deletedListing.json().files, ["hello.ts"]);
-    assert.deepEqual(deletedListing.json().deletedFiles, ["hello.ts"]);
+    assert.deepEqual(deletedListing.json().changes, [{ path: "hello.ts", kind: "deleted" }]);
     const deletedAtCommit = await inject({ method: "GET", url: prefix +
       "/commits/" + deletedHash.trim() + "/file?path=hello.ts" });
     assert.equal(deletedAtCommit.statusCode, 200);
@@ -895,6 +893,46 @@ test("commit history preserves separator characters in user-controlled metadata"
     assert.equal(result.commits[0]?.author, author);
   } finally {
     await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("commit history and detail describe merges, refs, body and change kinds", async () => {
+  const root = await mkdtemp(join(tempRoot, "prismo-commit-graph-"));
+  const path = join(root, "repo");
+  const author = ["-c", "user.name=Test", "-c", "user.email=test@example.org"];
+  try {
+    await git(root, ["init", "-b", "main", path]);
+    await writeFile(join(path, "old.txt"), "content that survives the rename\n");
+    await git(path, ["add", "."]);
+    await git(path, [...author, "commit", "-m", "Base"]);
+    await git(path, ["tag", "v1"]);
+    await git(path, ["switch", "-c", "feature"]);
+    await git(path, ["mv", "old.txt", "new.txt"]);
+    await writeFile(join(path, "added.txt"), "added\n");
+    await git(path, ["add", "."]);
+    await git(path, [...author, "commit", "-m", "Feature", "-m", "First line\nSecond line"]);
+    await git(path, ["switch", "main"]);
+    await git(path, [...author, "commit", "--allow-empty", "-m", "Main work"]);
+    await git(path, [...author, "merge", "--no-ff", "-m", "Merge feature", "feature"]);
+    const repo = { id: "graph", name: "repo", path };
+
+    const { commits } = await getCommits(repo);
+    const bySubject = Object.fromEntries(commits.map(commit => [commit.subject, commit]));
+    assert.deepEqual(bySubject["Merge feature"]!.parents,
+      [bySubject["Main work"]!.hash, bySubject.Feature!.hash]);
+    assert.deepEqual(bySubject.Base!.parents, []);
+    assert.deepEqual(bySubject["Merge feature"]!.refs, [{ kind: "head", name: "main" }]);
+    assert.deepEqual(bySubject.Feature!.refs, [{ kind: "branch", name: "feature" }]);
+    assert.deepEqual(bySubject.Base!.refs, [{ kind: "tag", name: "v1" }]);
+
+    const detail = await getCommitDetail(repo, bySubject.Feature!.hash);
+    assert.equal(detail.body, "First line\nSecond line");
+    assert.deepEqual(
+      detail.changes.map(({ path, previousPath, kind }) => ({ path, previousPath, kind })),
+      [{ path: "added.txt", previousPath: undefined, kind: "added" },
+        { path: "new.txt", previousPath: "old.txt", kind: "renamed" }]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 

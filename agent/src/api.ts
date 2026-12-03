@@ -3,7 +3,7 @@ import { Readable } from "node:stream";
 import { requireRepository, listRepositories } from "./config.js";
 import { PairingStore, deviceName } from "./pairing.js";
 import { UpdateStore } from "./updates.js";
-import { AccessError, getCommits, getCommitDiff, getCommitFile, getCommitFileChanges, getDiff, getStatus, readFileSnapshot, readImagePreview, TreeStore } from "./git.js";
+import { AccessError, getCommits, getCommitDiff, getCommitFile, getCommitDetail, getDiff, getStatus, readFileSnapshot, readImagePreview, TreeStore } from "./git.js";
 import { GitExecutor } from "./git-executor.js";
 
 type Params = { id: string };
@@ -255,10 +255,11 @@ export function createApp(pairing: PairingStore, updates: UpdateStore,
   );
   app.get<{ Params: Params & { hash: string } }>(
     "/api/v1/repositories/:id/commits/:hash/files", request => gitRequest(request, async () => {
-      const changes = await getCommitFileChanges(await repoOr404(request.params.id), request.params.hash);
+      const { body, changes } = await getCommitDetail(
+        await repoOr404(request.params.id), request.params.hash);
       return {
-        files: changes.map(change => change.path),
-        deletedFiles: changes.filter(change => change.deleted).map(change => change.path)
+        body,
+        changes: changes.map(({ path, previousPath, kind }) => ({ path, previousPath, kind }))
       };
     })
   );

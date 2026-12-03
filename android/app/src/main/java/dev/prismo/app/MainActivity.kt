@@ -20,7 +20,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -107,22 +106,6 @@ private enum class Tab(val title: String, val icon: ImageVector) {
     Files("파일", Icons.Outlined.FolderOpen),
     History("기록", Icons.Outlined.History)
 }
-private class HistoryState(refresh: Int) {
-    val commits = mutableStateOf<List<Commit>>(emptyList())
-    val cursor = mutableStateOf<String?>(null)
-    val nextCursor = mutableStateOf<String?>(null)
-    val loading = mutableStateOf(false)
-    val selectedHash = mutableStateOf<String?>(null)
-    val selectedFiles = mutableStateOf<Pair<String, CommitFiles>?>(null)
-    val pageError = mutableStateOf<String?>(null)
-    val fileError = mutableStateOf<String?>(null)
-    val reload = mutableIntStateOf(0)
-    val fileReload = mutableIntStateOf(0)
-    val pageRequestId = mutableIntStateOf(0)
-    val loadedPageRequestId = mutableIntStateOf(-1)
-    val loadedRefresh = mutableIntStateOf(refresh)
-    val scroll = LazyListState()
-}
 @Composable
 private fun PrismoApp() {
     val context = LocalContext.current
@@ -186,15 +169,19 @@ private fun parsePairCode(input: String): PairCode {
     }
     return PairCode(pc, secret)
 }
-private suspend fun verifyPairing(context: Context, pcID: String, token: String): Boolean {
+private enum class Registration { Registered, Unregistered, Unknown }
+
+private suspend fun verifyPairing(context: Context, pcID: String, token: String): Registration {
     val connection = PrismoClient.create(context, pcID, token)
     return try {
         connection.repositories()
-        true
+        Registration.Registered
     } catch (error: CancellationException) {
         throw error
+    } catch (error: HttpException) {
+        if (error.code() == 401) Registration.Unregistered else Registration.Unknown
     } catch (_: Exception) {
-        false
+        Registration.Unknown
     } finally {
         connection.close()
     }
@@ -209,47 +196,14 @@ private fun PairingScreen(onConnected: (String, String) -> Unit) {
     var showManual by rememberSaveable { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var ongoing by remember { mutableStateOf<Job?>(null) }
-    LaunchedEffect(Unit) {
-        val pending = PairingAttempt.read(context)
-        if (pending != null) {
-            busy = true
-            try {
-                if (verifyPairing(context, pending.first, pending.second)) {
-                    onConnected(pending.first, pending.second)
-                }
-            } finally {
-                busy = false
-            }
-        }
-    }
-    fun connect(raw: String) {
+    // One cancellable attempt at a time, whether it was started here or resumed.
+    fun attempt(action: suspend () -> Unit) {
         if (busy) return
         busy = true
         error = null
         ongoing = scope.launch {
             try {
-                val pairing = parsePairCode(raw)
-                val connection = PrismoClient.create(context, pairing.pcID)
-                try {
-                    require(connection.health().service == "Prismo") { "연결할 수 없습니다." }
-                    val deviceName = android.provider.Settings.Global.getString(
-                        context.contentResolver, android.provider.Settings.Global.DEVICE_NAME)
-                        ?.takeIf { it.isNotBlank() } ?: android.os.Build.MODEL
-                    val secret = ByteArray(32).also { SecureRandom().nextBytes(it) }
-                    val token = Base64.encodeToString(secret,
-                        Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
-                    PairingAttempt.save(context, pairing.pcID, token)
-                    val paired = try {
-                        connection.pair(PairRequest(pairing.secret, deviceName, token)).paired
-                    } catch (error: IOException) {
-                        if (!verifyPairing(context, pairing.pcID, token)) throw error
-                        true
-                    }
-                    check(paired) { "Pairing was not accepted" }
-                    onConnected(pairing.pcID, token)
-                } finally {
-                    connection.close()
-                }
+                action()
             } catch (exception: CancellationException) {
                 throw exception
             } catch (_: Exception) {
@@ -258,6 +212,48 @@ private fun PairingScreen(onConnected: (String, String) -> Unit) {
                 busy = false
                 ongoing = null
             }
+        }
+    }
+    LaunchedEffect(Unit) {
+        val pending = PairingAttempt.read(context) ?: return@LaunchedEffect
+        attempt {
+            when (verifyPairing(context, pending.pcID, pending.token)) {
+                Registration.Registered -> onConnected(pending.pcID, pending.token)
+                Registration.Unregistered ->
+                    if (!pending.canStillRegister()) PairingAttempt.clear(context)
+                Registration.Unknown -> Unit
+            }
+        }
+    }
+    fun connect(raw: String) = attempt {
+        val pairing = parsePairCode(raw)
+        val connection = PrismoClient.create(context, pairing.pcID)
+        try {
+            require(connection.health().service == "Prismo") { "연결할 수 없습니다." }
+            val deviceName = android.provider.Settings.Global.getString(
+                context.contentResolver, android.provider.Settings.Global.DEVICE_NAME)
+                ?.takeIf { it.isNotBlank() } ?: android.os.Build.MODEL
+            val secret = ByteArray(32).also { SecureRandom().nextBytes(it) }
+            val token = Base64.encodeToString(secret,
+                Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+            PairingAttempt.save(context, pairing.pcID, token)
+            val paired = try {
+                connection.pair(PairRequest(pairing.secret, deviceName, token)).paired
+            } catch (error: HttpException) {
+                // The PC answered with a refusal, so it did not register this token.
+                if (error.code() in 400..499) PairingAttempt.clear(context)
+                throw error
+            } catch (error: IOException) {
+                // The answer was lost; the PC may have registered the token anyway.
+                if (verifyPairing(context, pairing.pcID, token) != Registration.Registered) {
+                    throw error
+                }
+                true
+            }
+            check(paired) { "Pairing was not accepted" }
+            onConnected(pairing.pcID, token)
+        } finally {
+            connection.close()
         }
     }
     Column(
@@ -299,7 +295,7 @@ private fun PairingScreen(onConnected: (String, String) -> Unit) {
 }
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun RepositoryHome(api: PrismoAPI, prefs: ViewerPreferences,
+private fun RepositoryHome(api: PrismoAPI,prefs: ViewerPreferences,
                            onPrefs: ((ViewerPreferences) -> ViewerPreferences) -> Unit) {
     var repos by remember { mutableStateOf<List<RepoSummary>>(emptyList()) }
     var initialLoad by remember { mutableStateOf(true) }
@@ -332,7 +328,7 @@ private fun RepositoryHome(api: PrismoAPI, prefs: ViewerPreferences,
     val changesScroll = key(selectedID) { androidx.compose.foundation.lazy.rememberLazyListState() }
     val filesScroll = key(selectedID) { androidx.compose.foundation.lazy.rememberLazyListState() }
     val history = remember(selectedID) { HistoryState(refresh) }
-    val fileTree = remember(api, selectedID, refresh) { FileTreeState() }
+    val fileTree = remember(api, selectedID) { FileTreeState() }
     var collapsedChanges by rememberSaveable(selectedID) { mutableStateOf(emptyList<String>()) }
     var expandedFiles by rememberSaveable(selectedID) { mutableStateOf(emptyList<String>()) }
     fun toggleChangeFolder(path: String) {
@@ -377,10 +373,12 @@ private fun RepositoryHome(api: PrismoAPI, prefs: ViewerPreferences,
         } finally { initialLoad = false }
     }
     val activeRepo = repos.find { it.id == selectedID }
+    val openedCommit = history.selected.value.takeIf { tab == Tab.History }
     BackHandler(enabled = target != null || showingSettings || activeRepo != null) {
         when {
             target != null -> closeReader()
             showingSettings -> showingSettings = false
+            openedCommit != null -> history.select(null)
             activeRepo != null -> { selectedID = null; closeReader() }
         }
     }
@@ -392,6 +390,13 @@ private fun RepositoryHome(api: PrismoAPI, prefs: ViewerPreferences,
     }
     if (activeRepo != null && target != null) {
         ReaderPage(api, activeRepo.id, target, prefs, refresh, onBack = { closeReader() })
+        return
+    }
+    if (activeRepo != null && !showingSettings && openedCommit != null) {
+        CommitDetailPage(api, activeRepo.id, openedCommit, refresh, history,
+            onBack = { history.select(null) }) { path, deleted ->
+            openReader(path, commit = openedCommit.hash, deleted = deleted)
+        }
         return
     }
     Scaffold(
@@ -451,15 +456,13 @@ private fun RepositoryHome(api: PrismoAPI, prefs: ViewerPreferences,
                     fileTree, filesScroll, expandedFiles, ::toggleFileFolder) { path ->
                     openReader(path)
                 }
-                Tab.History -> HistoryPage(api, activeRepo.id, refresh, history) { path, hash, deleted ->
-                    openReader(path, commit = hash, deleted = deleted)
-                }
+                Tab.History -> HistoryPage(api, activeRepo.id, refresh, history, history::select)
             }
         }
     }
 }
 @Composable
-private fun ErrorText(error: String?) {
+internal fun ErrorText(error: String?) {
     if (!error.isNullOrBlank()) Text(
         error, color = MaterialTheme.colorScheme.error,
         style = MaterialTheme.typography.bodySmall,
@@ -556,121 +559,6 @@ private fun ChangesPage(
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
             GitChangesTree(current, scroll, collapsed, onToggle, open)
-        }
-    }
-}
-@Composable
-private fun HistoryPage(api: PrismoAPI, id: String, refresh: Int, history: HistoryState,
-                        open: (String, String, Boolean) -> Unit) {
-    var commits by history.commits
-    var cursor by history.cursor
-    var nextCursor by history.nextCursor
-    var loading by history.loading
-    var selectedHash by history.selectedHash
-    var selectedFiles by history.selectedFiles
-    var pageError by history.pageError
-    var fileError by history.fileError
-    var reload by history.reload
-    var fileReload by history.fileReload
-    var pageRequestId by history.pageRequestId
-    var loadedPageRequestId by history.loadedPageRequestId
-    var loadedRefresh by history.loadedRefresh
-    LaunchedEffect(api, id, refresh, reload, pageRequestId) {
-        if (loadedRefresh == refresh && loadedPageRequestId == pageRequestId) return@LaunchedEffect
-        loading = true
-        pageError = null
-        val requestCursor = requestPageCursor(refresh, loadedRefresh, cursor)
-        try {
-            val page = api.commits(id, requestCursor)
-            commits = mergePage(commits, page.commits, requestCursor == null)
-            nextCursor = page.nextCursor
-            cursor = requestCursor
-            loadedRefresh = refresh
-            loadedPageRequestId = pageRequestId
-            if (requestCursor == null) {
-                selectedHash = null
-                selectedFiles = null
-                fileError = null
-            }
-        } catch (e: CancellationException) { throw e }
-        catch (e: HttpException) {
-            if (requestCursor != null && e.code() == 404) {
-                cursor = null
-                pageRequestId++
-            }
-            else pageError = "커밋 기록을 불러올 수 없습니다."
-        } catch (_: Exception) {
-            pageError = "커밋 기록을 불러올 수 없습니다."
-        } finally {
-            loading = false
-        }
-    }
-    LaunchedEffect(api, id, selectedHash, fileReload) {
-        val hash = selectedHash
-        if (hash != null && selectedFiles?.first == hash) return@LaunchedEffect
-        fileError = null
-        selectedFiles = null
-        if (hash != null) try {
-            val listing = api.commitFiles(id, hash)
-            requireNotNull(listing.deletedFiles) { "Invalid commit files response" }
-            selectedFiles = hash to listing
-        } catch (e: CancellationException) { throw e }
-        catch (_: Exception) {
-            fileError = "커밋 파일을 불러올 수 없습니다."
-        }
-    }
-    BackHandler(enabled = selectedHash != null) {
-        selectedHash = null
-        selectedFiles = null
-    }
-    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
-        Text("커밋 기록", style = MaterialTheme.typography.titleMedium)
-        ErrorText(pageError)
-        if (pageError != null && !loading) {
-            OutlinedButton(onClick = { reload++ }) { Text("다시 불러오기") }
-        }
-        LazyColumn(state = history.scroll) {
-            items(commits, key = { it.hash }) { commit ->
-                HorizontalDivider()
-                Column(Modifier.fillMaxWidth().clickable {
-                    selectedHash = if (selectedHash == commit.hash) null else commit.hash
-                    selectedFiles = null
-                    fileError = null
-                }.padding(vertical = 10.dp)) {
-                    Text(commit.subject, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    Text(commit.hash.take(8) + "  •  " + commit.author,
-                        fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                if (selectedHash == commit.hash) {
-                    if (fileError != null) {
-                        ErrorText(fileError)
-                        OutlinedButton(onClick = { fileReload++ }) { Text("커밋 파일 다시 불러오기") }
-                    }
-                    if (selectedFiles?.first != commit.hash && fileError == null) {
-                        LinearProgressIndicator(Modifier.fillMaxWidth())
-                    }
-                    selectedFiles?.takeIf { it.first == commit.hash }?.second?.let { changes ->
-                        changes.files.forEach { path ->
-                            Text("  ↳ " + path, fontSize = 12.sp,
-                                modifier = Modifier.fillMaxWidth().clickable {
-                                    open(path, commit.hash, path in changes.deletedFiles)
-                                }.padding(vertical = 8.dp, horizontal = 8.dp))
-                        }
-                    }
-                }
-            }
-            if (nextCursor != null) item {
-                OutlinedButton(onClick = {
-                    cursor = nextCursor
-                    pageRequestId++
-                }, enabled = !loading && pageError == null,
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                    Text("더 보기")
-                }
-            }
-            if (loading) item {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-            }
         }
     }
 }
@@ -861,12 +749,18 @@ private fun ReaderPage(
         })
     }
     val dataRevision = if (target.commit == null) refresh else 0
-    var result by remember(target, mode, dataRevision) {
-        mutableStateOf<ReaderResult>(ReaderResult.Loading)
-    }
+    // Reading the same file again keeps it on screen, with the reading position.
+    var result by remember(target, mode) { mutableStateOf<ReaderResult>(ReaderResult.Loading) }
+    var outdated by remember(target, mode) { mutableStateOf(false) }
     var retry by remember(target, mode) { mutableIntStateOf(0) }
+    val failure = when (mode) {
+        "image" -> "이미지를 표시할 수 없습니다."
+        "diff" -> "변경 내용을 불러올 수 없습니다."
+        else -> "파일을 읽을 수 없습니다."
+    }
     LaunchedEffect(api, id, target, mode, dataRevision, retry, prefs.fullDiff) {
-        result = ReaderResult.Loading
+        outdated = false
+        if (result == ReaderResult.Failed) result = ReaderResult.Loading
         try {
             if (mode == "image") {
                 result = withContext(Dispatchers.IO) {
@@ -915,7 +809,10 @@ private fun ReaderPage(
                 result = if (content == null) ReaderResult.Missing else ReaderResult.Content(content)
             }
         } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { result = ReaderResult.Failed }
+        catch (_: Exception) {
+            if (result is ReaderResult.Content || result is ReaderResult.Picture) outdated = true
+            else result = ReaderResult.Failed
+        }
     }
     if (showFullPath) {
         AlertDialog(
@@ -989,33 +886,36 @@ private fun ReaderPage(
             }
         }
     }) { pad ->
-        Box(Modifier.fillMaxSize().padding(pad)) {
-            when (val current = result) {
-                ReaderResult.Loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                ReaderResult.Missing -> Text(
-                    "선택한 버전에는 파일이 없습니다. 삭제 내용은 변경 화면에서 확인할 수 있습니다.",
-                    modifier = Modifier.padding(16.dp),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                ReaderResult.Failed -> Column {
-                    ErrorText(when (mode) {
-                        "image" -> "이미지를 표시할 수 없습니다."
-                        "diff" -> "변경 내용을 불러올 수 없습니다."
-                        else -> "파일을 읽을 수 없습니다."
-                    })
-                    OutlinedButton(onClick = { retry++ }) { Text("다시 시도") }
+        Column(Modifier.fillMaxSize().padding(pad)) {
+            if (outdated) {
+                ErrorText(failure + " 이전에 읽은 내용입니다.")
+                OutlinedButton(onClick = { retry++ },
+                    modifier = Modifier.padding(horizontal = 16.dp)) { Text("다시 시도") }
+            }
+            Box(Modifier.fillMaxWidth().weight(1f)) {
+                when (val current = result) {
+                    ReaderResult.Loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                    ReaderResult.Missing -> Text(
+                        "선택한 버전에는 파일이 없습니다. 삭제 내용은 변경 화면에서 확인할 수 있습니다.",
+                        modifier = Modifier.padding(16.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    ReaderResult.Failed -> Column {
+                        ErrorText(failure)
+                        OutlinedButton(onClick = { retry++ }) { Text("다시 시도") }
+                    }
+                    is ReaderResult.Picture -> Image(
+                        bitmap = current.bitmap.asImageBitmap(),
+                        contentDescription = fileName,
+                        modifier = Modifier.fillMaxSize().padding(12.dp),
+                        contentScale = ContentScale.Fit
+                    )
+                    is ReaderResult.Content -> CodeViewer(
+                        path = target.path, mode = mode,
+                        source = current.text, preferences = prefs,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
-                is ReaderResult.Picture -> Image(
-                    bitmap = current.bitmap.asImageBitmap(),
-                    contentDescription = fileName,
-                    modifier = Modifier.fillMaxSize().padding(12.dp),
-                    contentScale = ContentScale.Fit
-                )
-                is ReaderResult.Content -> CodeViewer(
-                    path = target.path, mode = mode,
-                    source = current.text, preferences = prefs,
-                    modifier = Modifier.fillMaxSize()
-                )
             }
         }
     }

@@ -32,9 +32,12 @@ data class TreeEntry(val name: String, val path: String, val directory: Boolean)
 data class TreeList(val entries: List<TreeEntry>, val nextCursor: String?)
 data class FileData(val path: String, val content: String?)
 data class DiffData(val path: String, val diff: String)
-data class Commit(val hash: String, val subject: String, val author: String, val date: String)
+data class CommitRef(val kind: String, val name: String)
+data class Commit(val hash: String, val subject: String, val author: String, val date: String,
+                  val parents: List<String>, val refs: List<CommitRef>)
 data class CommitList(val commits: List<Commit>, val nextCursor: String?)
-data class CommitFiles(val files: List<String>, val deletedFiles: List<String>)
+data class CommitChange(val path: String, val previousPath: String? = null, val kind: String)
+data class CommitFiles(val body: String, val changes: List<CommitChange>)
 
 interface PrismoAPI {
     @GET("health") suspend fun health(): Health

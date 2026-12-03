@@ -439,6 +439,25 @@ export async function getDiff(
   return verifiedDiff(output, previousPath ? [previousPath, path] : [path]);
 }
 const COMMIT_PAGE_SIZE = 30;
+const COMMIT_FIELDS = 6;
+export type CommitRef = { kind: "head" | "branch" | "remote" | "tag"; name: string };
+/** Parse `%D` printed with --decorate=full. Other ref namespaces are not shown. */
+function parseCommitRefs(decoration: string): CommitRef[] {
+  const refs: CommitRef[] = [];
+  for (const entry of decoration.split(", ")) {
+    const current = entry.startsWith("HEAD -> ");
+    const name = entry.replace(/^(?:HEAD -> |tag: )/, "");
+    if (name === "HEAD") refs.push({ kind: "head", name });
+    else if (name.startsWith("refs/heads/")) {
+      refs.push({ kind: current ? "head" : "branch", name: name.slice(11) });
+    } else if (name.startsWith("refs/tags/")) {
+      refs.push({ kind: "tag", name: name.slice(10) });
+    } else if (name.startsWith("refs/remotes/") && !name.endsWith("/HEAD")) {
+      refs.push({ kind: "remote", name: name.slice(13) });
+    }
+  }
+  return refs;
+}
 export async function getCommits(repo: Repository, cursor?: string) {
   let anchor: string;
   let offset = 0;
@@ -456,20 +475,26 @@ export async function getCommits(repo: Repository, cursor?: string) {
     }
     await requireReachableCommit(repo, anchor);
   }
+  // Topological order keeps each branch together, which the history graph needs.
   const raw = await execRepoGit(repo, [
     "log", "-z", anchor, "--max-count=" + (COMMIT_PAGE_SIZE + 1),
-    "--skip=" + offset, "--format=%H%x00%s%x00%an%x00%aI"
+    "--skip=" + offset, "--topo-order", "--decorate=full",
+    "--format=%H%x00%s%x00%an%x00%aI%x00%P%x00%D"
   ]);
   const fields = raw.split("\0");
+  // Only the record terminator is dropped; the last record may end in empty fields.
   if (fields.at(-1) === "") fields.pop();
-  if (fields.length % 4 !== 0) throw new AccessError("Invalid Git history", 500);
+  if (fields.length % COMMIT_FIELDS !== 0) throw new AccessError("Invalid Git history", 500);
   const results = [];
-  for (let i = 0; i < fields.length; i += 4) {
-    const [hash, subject, author, date] = fields.slice(i, i + 4);
+  for (let i = 0; i < fields.length; i += COMMIT_FIELDS) {
+    const [hash, subject, author, date, parents, refs] = fields.slice(i, i + COMMIT_FIELDS);
     if (!/^[0-9a-f]{40,64}$/i.test(hash ?? "") || !date) {
       throw new AccessError("Invalid Git history", 500);
     }
-    results.push({ hash: hash!, subject: subject!, author: author!, date: date! });
+    results.push({
+      hash: hash!, subject: subject!, author: author!, date: date!,
+      parents: parents!.split(" ").filter(Boolean), refs: parseCommitRefs(refs!)
+    });
   }
   const commits = results.slice(0, COMMIT_PAGE_SIZE);
   return {
@@ -501,7 +526,7 @@ async function commitParents(repo: Repository, hash: string): Promise<string[]> 
   }
   return parents.slice(1);
 }
-type CommitChange = { path: string; previousPath?: string; deleted: boolean };
+type CommitChange = { path: string; previousPath?: string; kind: string; deleted: boolean };
 async function commitChanges(repo: Repository, hash: string, parents: string[]): Promise<CommitChange[]> {
   const raw = parents[0]
     ? await execRepoGit(repo, ["diff", "--no-ext-diff", "--no-textconv",
@@ -517,7 +542,10 @@ async function commitChanges(repo: Repository, hash: string, parents: string[]):
     const path = fields[i++];
     if (!path) throw new AccessError("Invalid commit change path", 500);
     if (!isProtectedPath(path) && (!previousPath || !isProtectedPath(previousPath))) {
-      changes.push({ path, ...(previousPath ? { previousPath } : {}), deleted: status === "D" });
+      changes.push({
+        path, ...(previousPath ? { previousPath } : {}),
+        kind: statusKind(status[0]!), deleted: status === "D"
+      });
     }
   }
   return changes;
@@ -646,4 +674,10 @@ export async function readImagePreview(
 export async function getCommitFileChanges(repo: Repository, hash: string): Promise<CommitChange[]> {
   const parents = await commitParents(repo, hash);
   return commitChanges(repo, hash, parents);
+}
+export async function getCommitDetail(repo: Repository, hash: string) {
+  const changes = await getCommitFileChanges(repo, hash);
+  // The hash is verified reachable by the listing above.
+  const body = await execRepoGit(repo, ["log", "-1", "--format=%b", hash]);
+  return { body: body.trimEnd(), changes };
 }

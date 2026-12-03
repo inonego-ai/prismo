@@ -1,7 +1,7 @@
 {
   "name": "prismo",
   "productName": "Prismo",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Prismo for Windows",
   "private": true,
   "type": "module",

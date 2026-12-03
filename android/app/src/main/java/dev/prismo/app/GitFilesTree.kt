@@ -81,11 +81,36 @@ internal fun fileRows(
     return output
 }
 
+/** The root and every expanded folder reachable through the loaded listings, parents first. */
+internal fun openFolders(pages: Map<String, List<TreeEntry>>, expanded: Set<String>): List<String> {
+    val output = mutableListOf("")
+    var index = 0
+    while (index < output.size) {
+        pages[output[index++]]?.forEach {
+            if (it.directory && it.path in expanded) output += it.path
+        }
+    }
+    return output
+}
+
+/** Reads a folder from its first page until it holds at least `count` entries or ends. */
+internal suspend fun PrismoAPI.listing(id: String, folder: String, count: Int): TreeList {
+    var page = tree(id, folder)
+    var entries = page.entries
+    while (entries.size < count) {
+        val cursor = page.nextCursor ?: break
+        page = tree(id, folder, cursor)
+        entries = entries + page.entries
+    }
+    return TreeList(entries, page.nextCursor)
+}
+
+/** Loaded listings of one repository. A refresh replaces them as they are read again. */
 internal class FileTreeState {
     val pages = mutableStateMapOf<String, List<TreeEntry>>()
     val cursors = mutableStateMapOf<String, String?>()
-    val failedFolders = mutableStateMapOf<String, Boolean>()
-    var error by mutableStateOf<String?>(null)
+    /** The refresh during which each folder was last read. */
+    val revisions = mutableStateMapOf<String, Int>()
 }
 
 @Composable
@@ -101,7 +126,7 @@ internal fun GitFilesTree(
 ) {
     val pages = state.pages
     val cursors = state.cursors
-    val failedFolders = state.failedFolders
+    val failedFolders = remember(api, id, refresh) { mutableStateMapOf<String, Boolean>() }
     val loadingFolders = remember(api, id, refresh) { mutableStateMapOf<String, Boolean>() }
     val scope = rememberCoroutineScope()
     val requestJob = remember(api, id, refresh) { SupervisorJob(scope.coroutineContext[Job]) }
@@ -109,36 +134,36 @@ internal fun GitFilesTree(
         onDispose { requestJob.cancel() }
     }
     val concurrency = remember(id, refresh) { Semaphore(4) }
-    var retry by remember(id, refresh) { mutableIntStateOf(0) }
 
     fun loadFolder(folder: String, more: Boolean = false) {
-        if (loadingFolders.containsKey(folder) || (!more && pages.containsKey(folder))) return
+        val current = state.revisions[folder] == refresh
+        if (loadingFolders.containsKey(folder) || (!more && current)) return
         if (more && cursors[folder] == null) return
         loadingFolders[folder] = true
         scope.launch(requestJob) {
             try {
                 concurrency.withPermit {
-                    val cursor = if (more) cursors[folder] else null
-                    var expired = false
-                    val page = try {
-                        api.tree(id, folder, cursor)
-                    } catch (exception: HttpException) {
-                        if (exception.code() != 410 || cursor == null) throw exception
-                        expired = true
-                        api.tree(id, folder)
-                    }
-                    pages[folder] = if (cursor != null && !expired) {
-                        pages[folder].orEmpty() + page.entries
-                    } else page.entries
-                    cursors[folder] = page.nextCursor
+                    val shown = pages[folder].orEmpty()
+                    // Read as far as the list already reached, so its position holds.
+                    val wanted = if (more) shown.size + 1 else shown.size
+                    val loaded = if (more && current) {
+                        try {
+                            val page = api.tree(id, folder, cursors[folder])
+                            TreeList(shown + page.entries, page.nextCursor)
+                        } catch (exception: HttpException) {
+                            if (exception.code() != 410) throw exception
+                            api.listing(id, folder, wanted)
+                        }
+                    } else api.listing(id, folder, wanted)
+                    pages[folder] = loaded.entries
+                    cursors[folder] = loaded.nextCursor
+                    state.revisions[folder] = refresh
                 }
                 failedFolders.remove(folder)
-                state.error = if (failedFolders.isNotEmpty()) "일부 폴더를 불러오지 못했습니다." else null
             } catch (exception: CancellationException) {
                 throw exception
             } catch (_: Exception) {
                 failedFolders[folder] = true
-                state.error = "일부 폴더를 불러오지 못했습니다."
             } finally {
                 loadingFolders.remove(folder)
             }
@@ -147,28 +172,31 @@ internal fun GitFilesTree(
 
     val expandedSet = expanded.toSet()
     val rows = fileRows(pages, cursors, expandedSet)
-    val visibleFolders = rows.filterIsInstance<FileTreeRow.Entry>()
-        .filter { it.item.directory && it.item.path in expandedSet }
-        .map { it.item.path }
-
-    LaunchedEffect(api, id, refresh, visibleFolders) {
-        loadFolder("")
-        for (folder in visibleFolders) loadFolder(folder)
+    val folders = openFolders(pages, expandedSet)
+    // A cached folder is read again only after its parent confirms it still exists.
+    val due = folders.filter {
+        state.revisions[it] != refresh && !failedFolders.containsKey(it) &&
+            (it.isEmpty() || !pages.containsKey(it) ||
+                state.revisions[it.substringBeforeLast('/', "")] == refresh)
     }
-    LaunchedEffect(api, id, refresh, retry) {
-        if (retry > 0) {
-            for (folder in failedFolders.keys.toList()) {
-                loadFolder(folder, more = pages.containsKey(folder) && cursors[folder] != null)
-            }
-        }
+    val failed = folders.filter { failedFolders.containsKey(it) }
+
+    LaunchedEffect(api, id, refresh, due) {
+        due.forEach { loadFolder(it) }
     }
     Column(Modifier.fillMaxSize()) {
         Text("파일 탐색기", style = MaterialTheme.typography.titleMedium,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp))
-        if (state.error != null) {
-            Text(state.error.orEmpty(), modifier = Modifier.padding(horizontal = 12.dp),
+        if (failed.isNotEmpty()) {
+            Text("일부 폴더를 불러오지 못했습니다.",
+                modifier = Modifier.padding(horizontal = 12.dp),
                 color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
-            TextButton(onClick = { retry++ }) { Text("다시 시도") }
+            TextButton(onClick = {
+                failed.forEach {
+                    failedFolders.remove(it)
+                    loadFolder(it, more = state.revisions[it] == refresh)
+                }
+            }) { Text("다시 시도") }
         }
         if (loadingFolders.isNotEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
         LazyColumn(state = scroll, contentPadding = PaddingValues(bottom = 20.dp)) {
@@ -238,7 +266,7 @@ internal fun GitFilesTree(
                 }
             }
             if (rows.isEmpty() && pages.containsKey("") &&
-                loadingFolders.isEmpty() && state.error == null) item {
+                loadingFolders.isEmpty() && failed.isEmpty()) item {
                 Text("파일이 없습니다.", modifier = Modifier.padding(16.dp),
                     fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

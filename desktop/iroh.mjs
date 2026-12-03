@@ -180,10 +180,13 @@ export class PrismoHost {
 
   async handleConnection(incoming, endpoint) {
     let connection;
+    let step = "accept";
     try {
       const handshake = await within(incoming.accept(), REQUEST_HEADER_TIMEOUT_MS);
+      step = "alpn";
       const protocol = await within(handshake.alpn(), REQUEST_HEADER_TIMEOUT_MS);
       if (!Buffer.from(protocol).equals(Buffer.from(ALPN))) return;
+      step = "connect";
       const connecting = handshake.connect();
       try {
         connection = await within(connecting, REQUEST_HEADER_TIMEOUT_MS);
@@ -191,6 +194,9 @@ export class PrismoHost {
         void connecting.then(late => late.close(0n, []), () => {});
         throw error;
       }
+    } catch (error) {
+      if (this.endpoint === endpoint) logTransportFailure("connection." + step, error);
+      return;
     } finally {
       if (this.endpoint === endpoint) this.handshakes--;
     }

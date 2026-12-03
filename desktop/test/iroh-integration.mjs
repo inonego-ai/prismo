@@ -414,6 +414,11 @@ void app.whenReady().then(async () => {
     assert.equal(errorHeader.status, 500);
     await malformed.recv.readExact(errorHeader.length);
     assert.equal((await send(a, "GET", "/health")).status, 200);
+    // A refused handshake must leave its stage and reason in the transport log.
+    const wrongAddress = new EndpointAddr(EndpointId.fromString(host.id), null,
+      ["127.0.0.1:" + host.endpoint.boundSockets()
+        .find(socket => socket.startsWith("0.0.0.0:")).split(":").at(-1)]);
+    await assert.rejects(clientA.connect(wrongAddress, Array.from(Buffer.from("prismo/other"))));
     assert.equal(host.onlinePeers().has(clientA.id().toString()), true);
     assert.equal(host.onlinePeers().has(clientB.id().toString()), true);
     assert.equal((await send(a, "GET", "/api/v1/repositories")).status, 401);
@@ -612,6 +617,7 @@ void app.whenReady().then(async () => {
     assert.match(transportLog, /\bconnected\b/);
     assert.match(transportLog, /\bdisconnected\b/);
     assert.match(transportLog, /response\.request-header InvalidRequest/);
+    assert.match(transportLog, /connection\.accept Error .*protocol/);
     assert.ok(!transportLog.includes(token), "Transport logs must not contain credentials");
     assert.ok(!transportLog.includes(clientA.id().toString()),
       "Transport logs must not contain peer identities");
